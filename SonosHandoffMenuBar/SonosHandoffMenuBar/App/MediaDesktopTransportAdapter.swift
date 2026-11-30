@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -163,16 +164,18 @@ final class MediaDesktopTransportAdapter {
         }
         defer { _ = AEDisposeDesc(&propertySpecifier) }
 
-        var target = AEAddressDesc()
-        let targetStatus = spotifyBundleIdentifier.withCString { pointer in
-            AECreateDesc(
-                DescType(typeApplicationBundleID),
-                pointer,
-                spotifyBundleIdentifier.lengthOfBytes(using: .utf8),
-                &target
-            )
+        guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: spotifyBundleIdentifier).first else {
+            return nil
         }
-        guard targetStatus == noErr else {
+        // Bundle-ID addressing can time out while the same Spotify process answers by PID.
+        var processIdentifier = application.processIdentifier
+        var target = AEAddressDesc()
+        guard AECreateDesc(
+            DescType(typeKernelProcessID),
+            &processIdentifier,
+            MemoryLayout<pid_t>.size,
+            &target
+        ) == noErr else {
             return nil
         }
         defer { _ = AEDisposeDesc(&target) }
@@ -231,15 +234,17 @@ final class MediaDesktopTransportAdapter {
         eventClass: String,
         eventID: String
     ) -> OSStatus {
-        var target = AEAddressDesc()
-        let targetStatus = bundleIdentifier.withCString { pointer in
-            AECreateDesc(
-                DescType(typeApplicationBundleID),
-                pointer,
-                bundleIdentifier.lengthOfBytes(using: .utf8),
-                &target
-            )
+        guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
+            return OSStatus(procNotFound)
         }
+        var processIdentifier = application.processIdentifier
+        var target = AEAddressDesc()
+        let targetStatus = AECreateDesc(
+            DescType(typeKernelProcessID),
+            &processIdentifier,
+            MemoryLayout<pid_t>.size,
+            &target
+        )
         guard targetStatus == noErr else {
             return OSStatus(targetStatus)
         }

@@ -82,6 +82,8 @@ typealias AppleEvent = AEAddressDesc
 
 let noErr: OSStatus = 0
 let typeApplicationBundleID: OSType = 0
+let typeKernelProcessID: OSType = 14
+let procNotFound: Int = -600
 let typeProperty: OSType = 1
 let typeType: OSType = 2
 let typeEnumerated: OSType = 3
@@ -135,7 +137,17 @@ func AECreateDesc(
     _ dataPtr: UnsafeRawPointer?,
     _ dataSize: Int,
     _ result: inout AEAddressDesc
-) -> OSStatus { noErr }
+) -> OSStatus {
+    descriptorType == typeKernelProcessID && dataPtr!.load(as: pid_t.self) == 123 ? noErr : -1712
+}
+
+final class NSRunningApplication {
+    let processIdentifier: pid_t = 123
+
+    static func runningApplications(withBundleIdentifier bundleIdentifier: String) -> [NSRunningApplication] {
+        bundleIdentifier == "com.spotify.client" ? [NSRunningApplication()] : []
+    }
+}
 
 func AECreateAppleEvent(
     _ eventClass: AEEventClass,
