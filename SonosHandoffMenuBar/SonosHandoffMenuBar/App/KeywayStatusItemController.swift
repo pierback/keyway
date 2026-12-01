@@ -174,6 +174,12 @@ final class KeywayStatusItemController: NSObject, NSPopoverDelegate {
         )
     }
 
+    private func openSpotifySettings() {
+        SettingsPane.pending = .spotify
+        NotificationCenter.default.post(name: .keywaySelectSettingsPane, object: SettingsPane.spotify)
+        openSettings()
+    }
+
     private func openChooserFromPopover() {
         if popover.isShown {
             postPopoverCloseAction = { [weak self] in
@@ -266,6 +272,7 @@ final class KeywayStatusItemController: NSObject, NSPopoverDelegate {
                 openChooser: { [weak self] in self?.openChooserFromPopover() },
                 openSonosSetup: { [weak self] in self?.openSonosSetupFromPopover() },
                 openSettings: { [weak self] in self?.openSettings() },
+                openSpotifySettings: { [weak self] in self?.openSpotifySettings() },
                 restartMediaRemoteHelper: { [weak self] in self?.restartMediaRemoteHelper(nil) },
                 quit: { NSApp.terminate(nil) }
             )
@@ -380,6 +387,7 @@ private struct KeywayControlCenterPopoverView: View {
     private let openChooser: @MainActor () -> Void
     private let openSonosSetup: @MainActor () -> Void
     private let openSettings: @MainActor () -> Void
+    private let openSpotifySettings: @MainActor () -> Void
     private let restartMediaRemoteHelper: @MainActor () -> Void
     private let quit: @MainActor () -> Void
     @State private var optionKeyPressed = false
@@ -399,6 +407,7 @@ private struct KeywayControlCenterPopoverView: View {
         openChooser: @escaping @MainActor () -> Void,
         openSonosSetup: @escaping @MainActor () -> Void,
         openSettings: @escaping @MainActor () -> Void,
+        openSpotifySettings: @escaping @MainActor () -> Void,
         restartMediaRemoteHelper: @escaping @MainActor () -> Void,
         quit: @escaping @MainActor () -> Void
     ) {
@@ -412,6 +421,7 @@ private struct KeywayControlCenterPopoverView: View {
         self.openChooser = openChooser
         self.openSonosSetup = openSonosSetup
         self.openSettings = openSettings
+        self.openSpotifySettings = openSpotifySettings
         self.restartMediaRemoteHelper = restartMediaRemoteHelper
         self.quit = quit
     }
@@ -603,7 +613,8 @@ private struct KeywayControlCenterPopoverView: View {
         MenuBarOutputSection(
             playback: playback,
             spotifySource: mediaSourceStore.rows.first { $0.target.isSpotify }?.target,
-            groupEditing: optionKeyPressed
+            groupEditing: optionKeyPressed,
+            openSpotifySettings: openSpotifySettings
         )
     }
 

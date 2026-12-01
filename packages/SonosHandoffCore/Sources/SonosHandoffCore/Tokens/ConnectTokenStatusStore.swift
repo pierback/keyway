@@ -13,6 +13,7 @@ public struct ConnectTokenStatus: Equatable, Sendable {
 public protocol ConnectTokenStatusChecking: Sendable {
     func validatedStatus() async throws -> ConnectTokenStatus
     func deleteProjectToken() throws
+    func deleteDesktopToken() throws
 }
 
 public struct ConnectTokenStatusStore: ConnectTokenStatusChecking, @unchecked Sendable {
@@ -66,6 +67,13 @@ public struct ConnectTokenStatusStore: ConnectTokenStatusChecking, @unchecked Se
 
     public func deleteProjectToken() throws {
         try projectTokenStore.delete()
+    }
+
+    public func deleteDesktopToken() throws {
+        guard FileManager.default.fileExists(atPath: desktopTokenURL.path) else {
+            return
+        }
+        try FileManager.default.removeItem(at: desktopTokenURL)
     }
 
     private func desktopTokenAvailable() throws -> Bool {

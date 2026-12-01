@@ -38,6 +38,7 @@ public enum SpotifyAuthError: LocalizedError, Equatable {
 }
 
 public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked Sendable {
+    public static let defaultClientID = "f8bd8fc9a72a458eb359333b4f3cda14"
     public static let callbackHost = SpotifyAuthCallbackServer.host
     public static let callbackPorts = SpotifyAuthCallbackServer.ports
     public static let callbackPath = SpotifyAuthCallbackServer.path
@@ -51,9 +52,11 @@ public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked S
     private let urlSession: URLSession
     private let browserOpener: @Sendable (URL) -> Bool
     private let projectTokenStore: ProjectWebAPITokenStore
+    private let projectAccessTokenProvider: SpotifyProjectAccessTokenProvider
     private let desktopTokenURL: URL
+    private let sleep: @Sendable (UInt64) async throws -> Void
 
-    public init(
+    public convenience init(
         tokenStore: TokenStoring,
         configStore: ConfigStoring,
         logger: Logger = Logger(),
@@ -61,20 +64,44 @@ public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked S
         applicationSupportDirectory: URL = ConfigPaths.applicationSupportDirectory,
         browserOpener: @escaping @Sendable (URL) -> Bool
     ) {
+        self.init(
+            tokenStore: tokenStore,
+            configStore: configStore,
+            logger: logger,
+            urlSession: urlSession,
+            applicationSupportDirectory: applicationSupportDirectory,
+            sleep: { try await Task.sleep(nanoseconds: $0) },
+            browserOpener: browserOpener
+        )
+    }
+
+    init(
+        tokenStore: TokenStoring,
+        configStore: ConfigStoring,
+        logger: Logger = Logger(),
+        urlSession: URLSession = .shared,
+        applicationSupportDirectory: URL = ConfigPaths.applicationSupportDirectory,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void,
+        browserOpener: @escaping @Sendable (URL) -> Bool
+    ) {
         self.tokenStore = tokenStore
         self.configStore = configStore
         self.logger = logger
         self.urlSession = urlSession
         self.projectTokenStore = ProjectWebAPITokenStore(applicationSupportDirectory: applicationSupportDirectory)
+        self.projectAccessTokenProvider = SpotifyProjectAccessTokenProvider(
+            applicationSupportDirectory: applicationSupportDirectory,
+            tokenClient: SpotifyConnectTokenClient(urlSession: urlSession)
+        )
         self.desktopTokenURL = applicationSupportDirectory.appendingPathComponent("spotify-desktop-connect-tokens.json")
+        self.sleep = sleep
         self.browserOpener = browserOpener
     }
 
     public func login() async throws {
         let config = try configStore.load()
-        guard let clientID = config.spotifyClientID?.trimmingCharacters(in: .whitespacesAndNewlines), !clientID.isEmpty else {
-            throw SpotifyAuthError.missingClientID
-        }
+        let configuredClientID = config.spotifyClientID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientID = configuredClientID?.isEmpty == false ? configuredClientID! : Self.defaultClientID
 
         let authorizationRequest = SpotifyAuthorizationRequest(clientID: clientID)
 
@@ -102,7 +129,8 @@ public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked S
                 accessToken: tokenResponse.accessToken,
                 refreshToken: tokenResponse.refreshToken,
                 clientID: clientID,
-                expiresAt: tokenResponse.expiresAt
+                expiresAt: tokenResponse.expiresAt,
+                userID: profile.id
             ))
         }, openAuthorizationURL: { redirectURI in
             let authorizationURL = SpotifyAuthorizationRequest.authorizationURL(
@@ -134,9 +162,21 @@ public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked S
                     redirectURI: redirectURI.absoluteString,
                     codeVerifier: authorizationRequest.codeVerifier
                 )
-                let profile = try await self.accountProfile(accessToken: tokenResponse.accessToken)
+                let userID: String
+                if let projectToken = try self.projectTokenStore.load() {
+                    if let savedUserID = projectToken.userID?.trimmingCharacters(in: .whitespacesAndNewlines), !savedUserID.isEmpty {
+                        userID = savedUserID
+                    } else if projectToken.hasCredentials {
+                        let projectAccessToken = try await self.projectAccessTokenProvider.accessToken()
+                        userID = try await self.accountProfile(accessToken: projectAccessToken).id
+                    } else {
+                        userID = try await self.accountProfile(accessToken: tokenResponse.accessToken).id
+                    }
+                } else {
+                    userID = try await self.accountProfile(accessToken: tokenResponse.accessToken).id
+                }
                 let tokens = [
-                    "SpotifyWebApiAuthCodePkce/\(clientID)/\(profile.id)": ConnectDesktopToken(
+                    "SpotifyWebApiAuthCodePkce/\(clientID)/\(userID)": ConnectDesktopToken(
                         accessToken: tokenResponse.accessToken,
                         refreshToken: tokenResponse.refreshToken,
                         expiresAt: tokenResponse.expiresAt
@@ -213,10 +253,14 @@ public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked S
                 throw SpotifyAuthError.tokenExchangeFailed("Unexpected account response.")
             }
             if httpResponse.statusCode == 429, attempt < Self.maxRateLimitRetries {
-                let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 1
-                logger.log(.info, "Spotify account check rate limited; retrying after \(retryAfter)s.")
-                try await Task.sleep(nanoseconds: UInt64(min(retryAfter, 5) * 1_000_000_000))
-                continue
+                let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .flatMap(Double.init) ?? 1
+                if retryAfter >= 0, retryAfter <= Self.maxRateLimitRetryAfterSeconds {
+                    logger.log(.info, "Spotify account check rate limited; retrying after \(retryAfter)s.")
+                    try await sleep(UInt64(retryAfter * 1_000_000_000))
+                    continue
+                }
             }
             guard 200 ..< 300 ~= httpResponse.statusCode else {
                 let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After") ?? "none"
@@ -229,6 +273,7 @@ public final class SpotifyAuthCoordinator: SpotifyAuthCoordinating, @unchecked S
     }
 
     private static let maxRateLimitRetries = 2
+    private static let maxRateLimitRetryAfterSeconds: Double = 60
 
     private static func formEncodedBody(_ parameters: [String: String]) -> Data {
         let value = parameters.map { key, value in

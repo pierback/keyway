@@ -11,6 +11,7 @@ struct MenuBarOutputSection: View {
     @ObservedObject var playback: PlaybackSyncController
     let spotifySource: MediaRemoteTarget?
     let groupEditing: Bool
+    let openSpotifySettings: @MainActor () -> Void
 
     @State private var forceGroupEditing = false
 
@@ -55,7 +56,34 @@ struct MenuBarOutputSection: View {
                 .animation(MenuBarMotion.rowUpdate, value: playback.outputRows)
                 .animation(MenuBarMotion.rowUpdate, value: playback.groupEditController.groupEditRows)
 
-            if let menuMessage = playback.menuMessage {
+            if playback.spotifyAuthRequired {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.orange)
+
+                    Text(playback.spotifyAuthMessage)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button("Sign In…", action: openSpotifySettings)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("spotify-auth-open-settings")
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                }
+                .padding(.top, 8)
+                .transition(MenuBarMotion.statusTransition)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("spotify-auth-banner")
+            } else if let menuMessage = playback.menuMessage {
                 Text(menuMessage)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)

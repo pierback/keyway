@@ -41,6 +41,7 @@ struct SpotifyAuthCoordinatorTests {
         #expect(token["refresh_token"] as? String == "refresh-token")
         #expect(token["client_id"] as? String == "client-id")
         #expect(token["expires_at"] as? Int != nil)
+        #expect(token["user_id"] as? String == "listener")
 
         let callbackBody = await callbackCapture.waitForBody()
         #expect(callbackBody?.contains("Spotify sign-in completed.") == true)
@@ -175,6 +176,231 @@ struct SpotifyAuthCoordinatorTests {
         let callbackBody = await callbackCapture.waitForBody()
         #expect(callbackBody?.contains("Could not save Spotify credentials securely.") == true)
     }
+
+    @Test
+    func loginDesktopReusesSavedWebAPIUserIDWithoutCallingAccountEndpoint() async throws {
+        let applicationSupportDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sonos-handoff-auth-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: applicationSupportDirectory)
+            SuccessfulSpotifyTokenURLProtocol.reset()
+        }
+
+        try ProjectWebAPITokenStore(applicationSupportDirectory: applicationSupportDirectory).save(
+            ProjectWebAPIToken(
+                accessToken: "project-access-token",
+                refreshToken: "project-refresh-token",
+                clientID: "client-id",
+                expiresAt: Int(Date().timeIntervalSince1970) + 3600,
+                userID: "saved-user-id"
+            )
+        )
+        SuccessfulSpotifyTokenURLProtocol.setAccountResponses([
+            (body: "", statusCode: 429, headers: ["Retry-After": "18"]),
+        ])
+
+        let callbackCapture = CallbackCapture()
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [SuccessfulSpotifyTokenURLProtocol.self]
+        let urlSession = URLSession(configuration: sessionConfiguration)
+
+        let coordinator = SpotifyAuthCoordinator(
+            tokenStore: MockTokenStore(token: nil),
+            configStore: MockConfigStore(config: AppConfig(spotifyClientID: "client-id")),
+            urlSession: urlSession,
+            applicationSupportDirectory: applicationSupportDirectory,
+            browserOpener: { authorizationURL in
+                Task {
+                    await openSpotifyCallback(from: authorizationURL, callbackCapture: callbackCapture)
+                }
+                return true
+            }
+        )
+
+        try await coordinator.loginDesktop()
+
+        let desktopTokenURL = applicationSupportDirectory.appendingPathComponent("spotify-desktop-connect-tokens.json")
+        let tokens = try JSONDecoder().decode([String: ConnectDesktopToken].self, from: Data(contentsOf: desktopTokenURL))
+        let key = "SpotifyWebApiAuthCodePkce/\(SpotifyConnectTokenClient.desktopClientID)/saved-user-id"
+        #expect(tokens[key]?.accessToken == "access-token")
+        #expect(tokens[key]?.refreshToken == "refresh-token")
+        #expect(SuccessfulSpotifyTokenURLProtocol.recordedRequests().map(\.url) == [SpotifyEndpoints.tokenURL])
+    }
+
+    @Test
+    func loginDesktopUsesProjectWebAPITokenForAccountLookupWhenUserIDNotSaved() async throws {
+        let applicationSupportDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sonos-handoff-auth-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: applicationSupportDirectory)
+            SuccessfulSpotifyTokenURLProtocol.reset()
+        }
+
+        try ProjectWebAPITokenStore(applicationSupportDirectory: applicationSupportDirectory).save(
+            ProjectWebAPIToken(
+                accessToken: "project-access-token",
+                refreshToken: "project-refresh-token",
+                clientID: "client-id",
+                expiresAt: Int(Date().timeIntervalSince1970) + 3600
+            )
+        )
+
+        let callbackCapture = CallbackCapture()
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [SuccessfulSpotifyTokenURLProtocol.self]
+        let urlSession = URLSession(configuration: sessionConfiguration)
+
+        let coordinator = SpotifyAuthCoordinator(
+            tokenStore: MockTokenStore(token: nil),
+            configStore: MockConfigStore(config: AppConfig(spotifyClientID: "client-id")),
+            urlSession: urlSession,
+            applicationSupportDirectory: applicationSupportDirectory,
+            browserOpener: { authorizationURL in
+                Task {
+                    await openSpotifyCallback(from: authorizationURL, callbackCapture: callbackCapture)
+                }
+                return true
+            }
+        )
+
+        try await coordinator.loginDesktop()
+
+        let accountRequest = SuccessfulSpotifyTokenURLProtocol.recordedRequests()
+            .first { $0.url?.absoluteString == "https://api.spotify.com/v1/me" }
+        #expect(accountRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer project-access-token")
+
+        let desktopTokenURL = applicationSupportDirectory.appendingPathComponent("spotify-desktop-connect-tokens.json")
+        let tokens = try JSONDecoder().decode([String: ConnectDesktopToken].self, from: Data(contentsOf: desktopTokenURL))
+        let key = "SpotifyWebApiAuthCodePkce/\(SpotifyConnectTokenClient.desktopClientID)/listener"
+        #expect(tokens[key]?.accessToken == "access-token")
+    }
+
+    @Test
+    func loginDesktopHonorsFullRetryAfterOnRateLimitedAccountCheck() async throws {
+        let applicationSupportDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sonos-handoff-auth-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: applicationSupportDirectory)
+            SuccessfulSpotifyTokenURLProtocol.reset()
+        }
+
+        SuccessfulSpotifyTokenURLProtocol.setAccountResponses([
+            (body: "", statusCode: 429, headers: ["Retry-After": "18"]),
+            (body: #"{"id":"listener","product":"premium","type":"user"}"#, statusCode: 200, headers: [:]),
+        ])
+
+        let sleepRecorder = SleepRecorder()
+        let callbackCapture = CallbackCapture()
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [SuccessfulSpotifyTokenURLProtocol.self]
+        let urlSession = URLSession(configuration: sessionConfiguration)
+
+        let coordinator = SpotifyAuthCoordinator(
+            tokenStore: MockTokenStore(token: nil),
+            configStore: MockConfigStore(config: AppConfig(spotifyClientID: "client-id")),
+            urlSession: urlSession,
+            applicationSupportDirectory: applicationSupportDirectory,
+            sleep: { nanoseconds in
+                await sleepRecorder.record(nanoseconds)
+            },
+            browserOpener: { authorizationURL in
+                Task {
+                    await openSpotifyCallback(from: authorizationURL, callbackCapture: callbackCapture)
+                }
+                return true
+            }
+        )
+
+        try await coordinator.loginDesktop()
+
+        #expect(await sleepRecorder.recordedNanoseconds() == [18_000_000_000])
+        let accountRequests = SuccessfulSpotifyTokenURLProtocol.recordedRequests()
+            .filter { $0.url?.absoluteString == "https://api.spotify.com/v1/me" }
+        #expect(accountRequests.count == 2)
+    }
+
+    @Test
+    func loginAbortsImmediatelyWhenRetryAfterExceedsLimit() async throws {
+        let applicationSupportDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sonos-handoff-auth-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: applicationSupportDirectory)
+            SuccessfulSpotifyTokenURLProtocol.reset()
+        }
+
+        SuccessfulSpotifyTokenURLProtocol.setAccountResponses([
+            (body: "", statusCode: 429, headers: ["Retry-After": "3600"]),
+        ])
+
+        let sleepRecorder = SleepRecorder()
+        let callbackCapture = CallbackCapture()
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [SuccessfulSpotifyTokenURLProtocol.self]
+        let urlSession = URLSession(configuration: sessionConfiguration)
+
+        let coordinator = SpotifyAuthCoordinator(
+            tokenStore: MockTokenStore(token: nil),
+            configStore: MockConfigStore(config: AppConfig(spotifyClientID: "client-id")),
+            urlSession: urlSession,
+            applicationSupportDirectory: applicationSupportDirectory,
+            sleep: { nanoseconds in
+                await sleepRecorder.record(nanoseconds)
+            },
+            browserOpener: { authorizationURL in
+                Task {
+                    await openSpotifyCallback(from: authorizationURL, callbackCapture: callbackCapture)
+                }
+                return true
+            }
+        )
+
+        let expectedError = SpotifyAuthError.tokenExchangeFailed(
+            "Spotify account check returned HTTP 429 (Retry-After: 3600)."
+        )
+        await #expect(throws: expectedError) {
+            try await coordinator.login()
+        }
+
+        #expect(await sleepRecorder.recordedNanoseconds().isEmpty)
+        let accountRequests = SuccessfulSpotifyTokenURLProtocol.recordedRequests()
+            .filter { $0.url?.absoluteString == "https://api.spotify.com/v1/me" }
+        #expect(accountRequests.count == 1)
+    }
+
+    @Test
+    func loginUsesDefaultClientIDWhenConfigClientIDIsMissing() async throws {
+        let applicationSupportDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sonos-handoff-auth-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: applicationSupportDirectory)
+            SuccessfulSpotifyTokenURLProtocol.reset()
+        }
+
+        let callbackCapture = CallbackCapture()
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [SuccessfulSpotifyTokenURLProtocol.self]
+        let urlSession = URLSession(configuration: sessionConfiguration)
+
+        let coordinator = SpotifyAuthCoordinator(
+            tokenStore: MockTokenStore(token: nil),
+            configStore: MockConfigStore(config: AppConfig(spotifyClientID: nil)),
+            urlSession: urlSession,
+            applicationSupportDirectory: applicationSupportDirectory,
+            browserOpener: { authorizationURL in
+                Task {
+                    await openSpotifyCallback(from: authorizationURL, callbackCapture: callbackCapture)
+                }
+                return true
+            }
+        )
+
+        try await coordinator.login()
+
+        let tokenURL = applicationSupportDirectory.appendingPathComponent("project-webapi-token.json")
+        let tokenData = try Data(contentsOf: tokenURL)
+        let token = try #require(JSONSerialization.jsonObject(with: tokenData) as? [String: Any])
+        #expect(token["client_id"] as? String == SpotifyAuthCoordinator.defaultClientID)
+    }
 }
 
 private final class SuccessfulSpotifyTokenURLProtocol: URLProtocol, @unchecked Sendable {
@@ -185,7 +411,11 @@ private final class SuccessfulSpotifyTokenURLProtocol: URLProtocol, @unchecked S
     }
 
     static func setAccountResponse(_ body: String, statusCode: Int = 200) {
-        recorder.setAccountResponse(body, statusCode: statusCode)
+        recorder.setAccountResponses([(body: body, statusCode: statusCode, headers: [:])])
+    }
+
+    static func setAccountResponses(_ responses: [(body: String, statusCode: Int, headers: [String: String])]) {
+        recorder.setAccountResponses(responses)
     }
 
     static func recordedRequests() -> [URLRequest] {
@@ -204,14 +434,17 @@ private final class SuccessfulSpotifyTokenURLProtocol: URLProtocol, @unchecked S
     override func startLoading() {
         Self.recorder.record(request)
         let isAccountRequest = request.url?.absoluteString == "https://api.spotify.com/v1/me"
-        let body = Data((isAccountRequest
-            ? Self.recorder.accountResponse()
-            : #"{"access_token":"access-token","refresh_token":"refresh-token"}"#).utf8)
+        let accountReply = isAccountRequest ? Self.recorder.nextAccountResponse() : nil
+        let body = Data((accountReply?.body ?? #"{"access_token":"access-token","refresh_token":"refresh-token"}"#).utf8)
+        var headers = ["Content-Type": "application/json"]
+        if let extraHeaders = accountReply?.headers {
+            headers.merge(extraHeaders) { _, new in new }
+        }
         let response = HTTPURLResponse(
             url: request.url!,
-            statusCode: isAccountRequest ? Self.recorder.accountStatusCode() : 200,
+            statusCode: accountReply?.statusCode ?? 200,
             httpVersion: nil,
-            headerFields: ["Content-Type": "application/json"]
+            headerFields: headers
         )!
 
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -225,21 +458,22 @@ private final class SuccessfulSpotifyTokenURLProtocol: URLProtocol, @unchecked S
 private final class SpotifyAuthRequestRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [URLRequest] = []
-    private var accountResponseBody = #"{"id":"listener","product":"premium","type":"user"}"#
-    private var accountResponseStatusCode = 200
+    private var accountResponses: [(body: String, statusCode: Int, headers: [String: String])] = [
+        (body: #"{"id":"listener","product":"premium","type":"user"}"#, statusCode: 200, headers: [:]),
+    ]
 
     func reset() {
         lock.lock()
         requests = []
-        accountResponseBody = #"{"id":"listener","product":"premium","type":"user"}"#
-        accountResponseStatusCode = 200
+        accountResponses = [
+            (body: #"{"id":"listener","product":"premium","type":"user"}"#, statusCode: 200, headers: [:]),
+        ]
         lock.unlock()
     }
 
-    func setAccountResponse(_ body: String, statusCode: Int) {
+    func setAccountResponses(_ responses: [(body: String, statusCode: Int, headers: [String: String])]) {
         lock.lock()
-        accountResponseBody = body
-        accountResponseStatusCode = statusCode
+        accountResponses = responses
         lock.unlock()
     }
 
@@ -255,16 +489,25 @@ private final class SpotifyAuthRequestRecorder: @unchecked Sendable {
         return requests
     }
 
-    func accountResponse() -> String {
+    func nextAccountResponse() -> (body: String, statusCode: Int, headers: [String: String]) {
         lock.lock()
         defer { lock.unlock() }
-        return accountResponseBody
+        if accountResponses.count > 1 {
+            return accountResponses.removeFirst()
+        }
+        return accountResponses[0]
+    }
+}
+
+private actor SleepRecorder {
+    private var sleeps: [UInt64] = []
+
+    func record(_ nanoseconds: UInt64) {
+        sleeps.append(nanoseconds)
     }
 
-    func accountStatusCode() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return accountResponseStatusCode
+    func recordedNanoseconds() -> [UInt64] {
+        sleeps
     }
 }
 

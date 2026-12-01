@@ -5,17 +5,20 @@ public struct ProjectWebAPIToken: Codable, Equatable, Sendable {
     public var refreshToken: String
     public var clientID: String
     public var expiresAt: Int?
+    public var userID: String?
 
     public init(
         accessToken: String,
         refreshToken: String,
         clientID: String,
-        expiresAt: Int? = nil
+        expiresAt: Int? = nil,
+        userID: String? = nil
     ) {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.clientID = clientID
         self.expiresAt = expiresAt
+        self.userID = userID
     }
 
     public var isComplete: Bool {
@@ -33,6 +36,7 @@ public struct ProjectWebAPIToken: Codable, Equatable, Sendable {
         case refreshToken = "refresh_token"
         case clientID = "client_id"
         case expiresAt = "expires_at"
+        case userID = "user_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,6 +45,7 @@ public struct ProjectWebAPIToken: Codable, Equatable, Sendable {
         refreshToken = try container.decode(String.self, forKey: .refreshToken)
         clientID = try container.decode(String.self, forKey: .clientID)
         expiresAt = try container.decodeIfPresent(Int.self, forKey: .expiresAt)
+        userID = try container.decodeIfPresent(String.self, forKey: .userID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -49,6 +54,7 @@ public struct ProjectWebAPIToken: Codable, Equatable, Sendable {
         try container.encode(refreshToken, forKey: .refreshToken)
         try container.encode(clientID, forKey: .clientID)
         try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try container.encodeIfPresent(userID, forKey: .userID)
     }
 }
 

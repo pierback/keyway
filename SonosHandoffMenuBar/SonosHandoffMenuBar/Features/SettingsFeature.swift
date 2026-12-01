@@ -124,7 +124,17 @@ struct SettingsFeature: View {
         }
         .frame(width: Self.preferredWindowSize.width, height: Self.preferredWindowSize.height)
         .task {
+            if let pane = SettingsPane.pending {
+                selectedPane = pane
+                SettingsPane.pending = nil
+            }
             await reloadState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .keywaySelectSettingsPane)) { notification in
+            if let pane = notification.object as? SettingsPane {
+                selectedPane = pane
+                SettingsPane.pending = nil
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshShortcutState()
@@ -247,25 +257,17 @@ struct SettingsFeature: View {
 
         Section("Connections") {
             LabeledContent {
-                HStack(spacing: 10) {
-                    StatusLabel(
-                        text: spotifyAuthCheckError != nil ? "Check failed" : desktopTokenAvailable ? "Signed in" : "Sign-in required",
-                        available: spotifyAuthCheckError == nil && desktopTokenAvailable
-                    )
-                    Button(desktopTokenAvailable ? "Sign In Again" : "Sign In") {
-                        startSpotifyDesktopSignIn()
-                    }
-                    .disabled(isSigningIn)
-                    .help("Signs in through the Spotify desktop client, which Sonos handoff requires. Not an official Spotify integration.")
-                    .accessibilityIdentifier("settings.spotify.desktopSignIn")
-                }
+                StatusLabel(
+                    text: spotifyAuthCheckError != nil ? "Check failed" : desktopTokenAvailable ? "Signed in" : "Sign-in required",
+                    available: spotifyAuthCheckError == nil && desktopTokenAvailable
+                )
             } label: {
                 Text("Sonos handoff")
                 Text("Desktop Connect token")
             }
             LabeledContent {
                 StatusLabel(
-                    text: spotifyAuthCheckError != nil ? "Check failed" : webAPITokenAvailable ? "Sign-in valid" : "Sign in again",
+                    text: spotifyAuthCheckError != nil ? "Check failed" : webAPITokenAvailable ? "Signed in" : "Sign-in required",
                     available: spotifyAuthCheckError == nil && webAPITokenAvailable
                 )
             } label: {
@@ -286,7 +288,7 @@ struct SettingsFeature: View {
             DisclosureGroup("Developer") {
                 LabeledContent("Client ID") {
                     HStack(spacing: 8) {
-                        TextField("Client ID", text: $spotifyClientID, prompt: Text("Spotify Client ID"))
+                        TextField("Client ID", text: $spotifyClientID, prompt: Text("Built-in Keyway Client ID"))
                             .labelsHidden()
                             .font(.system(size: 12, design: .monospaced))
                             .frame(width: 260)
@@ -310,13 +312,13 @@ struct SettingsFeature: View {
 
     @ViewBuilder
     private var spotifyAuthActionButton: some View {
-        if webAPITokenAvailable {
+        if desktopTokenAvailable && webAPITokenAvailable {
             Button("Sign Out") {
                 signOutSpotify()
             }
             .disabled(isSigningIn)
         } else {
-            Button(isSigningIn ? "Signing In..." : "Sign In to Web API") {
+            Button(isSigningIn ? "Signing In..." : "Sign In") {
                 startSpotifySignIn()
             }
             .buttonStyle(.borderedProminent)
@@ -629,7 +631,7 @@ struct SettingsFeature: View {
         }
 
         if desktopTokenAvailable && webAPITokenAvailable {
-            return "Spotify Desktop Connect and Web API tokens are available."
+            return "Spotify Web API and Sonos handoff are connected."
         }
 
         guard hasCheckedSpotifyAuthentication else {
@@ -637,14 +639,14 @@ struct SettingsFeature: View {
         }
 
         if webAPITokenAvailable {
-            return "Web API sign-in is valid. Copy the Desktop Connect token from a working Keyway Mac to enable Sonos handoff."
+            return "Web API is connected. Sign in to finish Sonos handoff setup."
         }
 
         if desktopTokenAvailable {
-            return "Desktop Connect is ready. Sign in for Spotify playback verification and volume sync."
+            return "Sonos handoff is connected. Sign in to enable playback state and volume sync."
         }
 
-        return "Sign in for Web API access, then copy the Desktop Connect token from a working Keyway Mac."
+        return "Sign in with Spotify to enable playback sync and Sonos handoff."
     }
 
     private var configImportBadgeTitle: String {
@@ -968,29 +970,19 @@ struct SettingsFeature: View {
         authMessage = nil
         isSigningIn = true
         let authCoordinator = self.authCoordinator
+        let needsWebAPI = !webAPITokenAvailable
+        let needsDesktop = !desktopTokenAvailable
 
         Task {
             defer { isSigningIn = false }
             do {
-                try await authCoordinator.login()
-                authMessage = "Spotify Web API sign-in completed."
-            } catch {
-                authMessage = error.localizedDescription
-            }
-            await reloadState()
-        }
-    }
-
-    private func startSpotifyDesktopSignIn() {
-        authMessage = nil
-        isSigningIn = true
-        let authCoordinator = self.authCoordinator
-
-        Task {
-            defer { isSigningIn = false }
-            do {
-                try await authCoordinator.loginDesktop()
-                authMessage = "Spotify sign-in for Sonos handoff completed."
+                if needsWebAPI {
+                    try await authCoordinator.login()
+                }
+                if needsDesktop {
+                    try await authCoordinator.loginDesktop()
+                }
+                authMessage = "Spotify sign-in completed."
             } catch {
                 authMessage = error.localizedDescription
             }
@@ -1002,10 +994,11 @@ struct SettingsFeature: View {
         do {
             try tokenStore.deleteRefreshToken()
             try connectTokenStatusStore.deleteProjectToken()
-            authMessage = "Removed Spotify Web API sign-in tokens."
+            try connectTokenStatusStore.deleteDesktopToken()
+            authMessage = "Signed out of Spotify."
             Task { await reloadSpotifyAuthState() }
         } catch {
-            authMessage = "Could not remove the Spotify Web API token."
+            authMessage = "Could not remove Spotify sign-in tokens."
         }
     }
 
@@ -1120,7 +1113,9 @@ private struct ShortcutRecorderField: View {
     }
 }
 
-private enum SettingsPane: String, CaseIterable, Identifiable {
+enum SettingsPane: String, CaseIterable, Identifiable {
+    @MainActor static var pending: SettingsPane?
+
     case general = "General"
     case shortcuts = "Shortcuts"
     case spotify = "Spotify"
@@ -1154,6 +1149,10 @@ private enum SettingsPane: String, CaseIterable, Identifiable {
         case .advanced: .gray
         }
     }
+}
+
+extension Notification.Name {
+    static let keywaySelectSettingsPane = Notification.Name("com.fpieringer.Keyway.selectSettingsPane")
 }
 
 private struct StatusLabel: View {
